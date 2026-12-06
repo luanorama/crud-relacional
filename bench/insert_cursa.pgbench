@@ -1,0 +1,3 @@
+\set turma random(1, 20000)
+\set k random(1, 2000000000)
+INSERT INTO bench.cursa(mat_estudante, id_turma, nota) VALUES ('B' || :client_id || '_' || :k, :turma, 7.5) ON CONFLICT DO NOTHING;

@@ -1,0 +1,38 @@
+services:
+  postgres-test:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: universidade_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d universidade_db"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - ./sql/pre_carga.sql:/docker-entrypoint-initdb.d/00_pre.sql:ro
+      - ./sql/universidade.sql:/docker-entrypoint-initdb.d/10_universidade.sql:ro
+      - ./sql/pos_carga.sql:/docker-entrypoint-initdb.d/20_pos_carga.sql:ro
+      - ./tests/sql/30_roles.sql:/docker-entrypoint-initdb.d/30_roles.sql:ro
+  tests:
+    build:
+      context: .
+      dockerfile: Dockerfile.test
+    environment:
+      DB_HOST: postgres-test
+      DB_PORT: 5432
+      DB_NAME: universidade_db
+      DB_USER: app_crud
+      DB_PASSWORD: app_test
+      DB_SSLMODE: disable
+      API_KEY: test-api-key
+      DOCS_ATIVO: "true"
+      DATABASE_URL: postgresql://app_crud:app_test@postgres-test:5432/universidade_db
+    volumes:
+      - ./docs:/tests/docs
+    depends_on:
+      postgres-test:
+        condition: service_healthy

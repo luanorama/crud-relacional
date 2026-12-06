@@ -1,0 +1,2 @@
+GRANT hop_etl TO CURRENT_USER;
+CREATE DATABASE dw_turmas OWNER hop_etl;
