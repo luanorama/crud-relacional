@@ -1,6 +1,7 @@
-from collections.abc import Generator
+from collections.abc import Iterator
 
 from fastapi import Request
+from psycopg import Connection
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
@@ -8,10 +9,7 @@ from app.config import settings
 
 
 def open_pool() -> ConnectionPool:
-    if not settings.api_key:
-        raise RuntimeError("API_KEY precisa estar definida")
-    if settings.pool_min < 1 or settings.pool_max < settings.pool_min:
-        raise RuntimeError("POOL_MIN/POOL_MAX inválidos")
+    settings.validar()
     pool = ConnectionPool(
         conninfo=settings.conninfo,
         min_size=settings.pool_min,
@@ -23,7 +21,7 @@ def open_pool() -> ConnectionPool:
     return pool
 
 
-def get_conn(request: Request) -> Generator:
+def get_conn(request: Request) -> Iterator[Connection]:
     pool: ConnectionPool = request.app.state.pool
     with pool.connection() as conn:
         with conn.transaction():

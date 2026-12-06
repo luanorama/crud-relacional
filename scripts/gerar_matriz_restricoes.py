@@ -14,7 +14,7 @@ FROM information_schema.columns WHERE table_schema = 'universidade' ORDER BY tab
 """
 
 
-def main():
+def main() -> None:
     conn = psycopg.connect(os.environ["DATABASE_URL"], sslmode=os.getenv("DB_SSLMODE", "require"))
     with conn, conn.cursor() as cur:
         cur.execute(SQL_CONSTRAINTS)

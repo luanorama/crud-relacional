@@ -1,133 +1,216 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from psycopg import Connection
-from app.config import settings
-from app.repositorios.base import Repositorio
+
+from app.constantes import SCHEMA_UNIVERSIDADE
+from app.evidencia import Evidencia, GravadorEvidencia
+from app.repositorios.base import Chave, Linha, Repositorio
 
 
-def cpf_saida(valor: Any) -> str | None:
+def formatar_cpf(valor: Any) -> str | None:
     return None if valor is None else str(int(valor)).zfill(11)
 
 
-def limpar_senha(linha: dict[str, Any] | None) -> dict[str, Any] | None:
+def sem_senha(linha: Linha | None) -> Linha | None:
     if linha is None:
         return None
-    return {k: (cpf_saida(v) if k == "cpf" else v) for k, v in linha.items() if k != "senha"}
+    return {chave: valor for chave, valor in linha.items() if chave != "senha"}
+
+
+def formatar_cpf_na_linha(linha: Linha | None) -> Linha | None:
+    if linha is None:
+        return None
+    apresentada = dict(linha)
+    if apresentada.get("cpf") is not None:
+        apresentada["cpf"] = formatar_cpf(apresentada["cpf"])
+    return apresentada
 
 
 class RepositorioSQL(Repositorio):
-    """CRUD SQL parametrizado. Identificadores vêm apenas das configurações internas."""
+    """CRUD SQL parametrizado; identificadores vêm somente de código interno."""
 
-    def __init__(self, conn: Connection, tabela: str, chave: tuple[str, ...], campos: tuple[str, ...], *, segredos: bool = False):
-        self.conn, self.tabela, self.chave, self.campos = conn, tabela, chave, campos
+    def __init__(
+        self,
+        conn: Connection,
+        tabela: str,
+        chave: tuple[str, ...],
+        campos: tuple[str, ...],
+        *,
+        segredos: bool = False,
+        gravador: GravadorEvidencia | None = None,
+    ) -> None:
+        self.conn = conn
+        self.tabela = tabela
+        self.chave = chave
+        self.campos = campos
         self.segredos = segredos
+        self.gravador = gravador
 
-    def _registrar(self, operacao: str, antes: Any, sql: str, parametros: Any, depois: Any, dependentes: Any = None) -> None:
-        if not settings.evidencias_ativas:
+    def _registrar(
+        self,
+        operacao: str,
+        antes: Any,
+        sql: str,
+        parametros: Any,
+        depois: Any,
+        dependentes: Any = None,
+    ) -> None:
+        if self.gravador is None:
             return
-        from app.evidencia import gravar
-        gravar(f"{self.tabela}: {operacao}", f"{self.tabela}_{operacao}", antes, sql, parametros, depois, dependentes)
+        self.gravador(Evidencia(
+            titulo=f"{self.tabela}: {operacao}",
+            operacao=f"{self.tabela}_{operacao}",
+            antes=antes,
+            comando=sql,
+            parametros=parametros,
+            depois=depois,
+            dependentes=dependentes,
+        ))
 
-    def _dependentes(self, chave: Any) -> dict[str, Any]:
-        if self.tabela == "usuario":
-            cpf = chave if not isinstance(chave, tuple) else chave[0]
-            cpf = int(cpf)
-            return {
-                "professor": self.conn.execute("SELECT mat_professor, cpf FROM universidade.professor WHERE cpf = %s", (cpf,)).fetchall(),
-                "estudante": self.conn.execute("SELECT mat_estudante, cpf FROM universidade.estudante WHERE cpf = %s", (cpf,)).fetchall(),
-            }
-        if self.tabela == "professor":
-            mat = chave if not isinstance(chave, tuple) else chave[0]
-            return {
-                "leciona": self.conn.execute("SELECT id_turma, mat_professor FROM universidade.leciona WHERE mat_professor = %s", (mat,)).fetchall(),
-                "departamento": self.conn.execute("SELECT cod_depto, chefe FROM universidade.departamento WHERE chefe = %s", (mat,)).fetchall(),
-                "plano": self.conn.execute("SELECT id_projeto, mat_professor, mat_estudante, ano FROM universidade.plano WHERE mat_professor = %s", (mat,)).fetchall(),
-            }
-        if self.tabela == "turma":
-            tid = chave if not isinstance(chave, tuple) else chave[0]
-            return {
-                "leciona": self.conn.execute("SELECT id_turma, mat_professor FROM universidade.leciona WHERE id_turma = %s", (tid,)).fetchall(),
-                "cursa": self.conn.execute("SELECT mat_estudante, id_turma, nota FROM universidade.cursa WHERE id_turma = %s", (tid,)).fetchall(),
-            }
+    def _dependentes(self, chave: Chave) -> dict[str, Any]:
         return {}
 
     @property
     def projecao(self) -> str:
-        campos_resposta = tuple(c for c in self.campos if not (self.segredos and c == "senha"))
+        campos_resposta = tuple(campo for campo in self.campos if not (self.segredos and campo == "senha"))
         return ", ".join(campos_resposta)
 
-    def inserir(self, dados: dict[str, Any]) -> dict[str, Any]:
-        valores = {k: v for k, v in dados.items() if k in self.campos and v is not None}
+    def _apresentar(self, linha: Linha | None) -> Linha | None:
+        apresentada = sem_senha(linha) if self.segredos else linha
+        return formatar_cpf_na_linha(apresentada)
+
+    def _valores_chave(self, chave: Chave) -> tuple[int | str, ...]:
+        return chave if isinstance(chave, tuple) else (chave,)
+
+    def _condicao_chave(self) -> str:
+        return " AND ".join(f"{campo} = %s" for campo in self.chave)
+
+    def _parametros_chave(self, valores: tuple[int | str, ...]) -> dict[str, int | str]:
+        return dict(zip(self.chave, valores))
+
+    def _campos_atualizaveis(self, campos: dict[str, Any]) -> dict[str, Any]:
+        return {
+            campo: valor
+            for campo, valor in campos.items()
+            if campo in self.campos and self._campo_pode_ser_atualizado(campo, valor)
+        }
+
+    def _campo_pode_ser_atualizado(self, campo: str, valor: Any) -> bool:
+        return campo not in self.chave or valor is not None
+
+    def _normalizar_campos(self, campos: dict[str, Any]) -> dict[str, Any]:
+        valores = dict(campos)
+        if valores.get("cpf") is not None:
+            valores["cpf"] = int(valores["cpf"])
+        return valores
+
+    def _nova_chave(
+        self,
+        chave: Chave,
+        valores: dict[str, Any],
+        valores_chave: tuple[int | str, ...],
+    ) -> Chave:
+        nova_chave = tuple(
+            valores.get(campo, anterior)
+            for campo, anterior in zip(self.chave, valores_chave)
+        )
+        return nova_chave if isinstance(chave, tuple) else nova_chave[0]
+
+    def _registrar_ciclo_evidencia(
+        self,
+        operacao: str,
+        chave: Chave,
+        antes: Linha | None,
+        dependentes_antes: dict[str, Any],
+        registro: dict[str, Any],
+    ) -> None:
+        if "sql" not in registro:
+            return
+        chave_depois = registro.get("chave_depois", chave)
+        dependentes_depois = self._dependentes(chave_depois)
+        self._registrar(
+            operacao,
+            antes,
+            registro["sql"],
+            registro["parametros"],
+            registro["linha"],
+            {"antes": dependentes_antes, "depois": dependentes_depois},
+        )
+
+    def _capturar_estado_evidencia(
+        self, chave: Chave
+    ) -> tuple[Linha | None, dict[str, Any]]:
+        return self.buscar(chave), self._dependentes(chave)
+
+    @contextmanager
+    def _ciclo_evidencia(self, operacao: str, chave: Chave) -> Iterator[dict[str, Any] | None]:
+        if self.gravador is None:
+            yield None
+            return
+
+        antes, dependentes_antes = self._capturar_estado_evidencia(chave)
+        registro: dict[str, Any] = {}
+        yield registro
+        self._registrar_ciclo_evidencia(operacao, chave, antes, dependentes_antes, registro)
+
+    def inserir(self, dados: Linha) -> Linha:
+        valores = {chave: valor for chave, valor in dados.items() if chave in self.campos and valor is not None}
         if "cpf" in dados and dados["cpf"] is not None:
             valores["cpf"] = int(dados["cpf"])
-        cols = tuple(valores)
-        sql = f"INSERT INTO universidade.{self.tabela} ({', '.join(cols)}) VALUES ({', '.join(['%s'] * len(cols))}) RETURNING {self.projecao}"
-        row = self.conn.execute(sql, tuple(valores[c] for c in cols)).fetchone()
-        self._registrar("post", None, sql, valores, row)
-        if self.segredos:
-            return limpar_senha(row)
-        if row and "cpf" in row and row["cpf"] is not None:
-            row["cpf"] = cpf_saida(row["cpf"])
-        return row
+        colunas = tuple(valores)
+        placeholders = ", ".join(["%s"] * len(colunas))
+        sql = f"INSERT INTO {SCHEMA_UNIVERSIDADE}.{self.tabela} ({', '.join(colunas)}) VALUES ({placeholders}) RETURNING {self.projecao}"
+        linha = self.conn.execute(sql, tuple(valores[coluna] for coluna in colunas)).fetchone()
+        self._registrar("post", None, sql, valores, linha)
+        return self._apresentar(linha)
 
-    def buscar(self, chave: Any) -> dict[str, Any] | None:
-        keyvals = chave if isinstance(chave, tuple) else (chave,)
-        where = " AND ".join(f"{c} = %s" for c in self.chave)
-        row = self.conn.execute(f"SELECT {self.projecao} FROM universidade.{self.tabela} WHERE {where}", keyvals).fetchone()
-        self._registrar("get", None, f"SELECT {self.projecao} FROM universidade.{self.tabela} WHERE {where}", dict(zip(self.chave, keyvals)), row)
-        if self.segredos:
-            return limpar_senha(row)
-        if row and "cpf" in row and row["cpf"] is not None:
-            row["cpf"] = cpf_saida(row["cpf"])
-        return row
+    def buscar(self, chave: Chave) -> Linha | None:
+        valores_chave = self._valores_chave(chave)
+        sql = f"SELECT {self.projecao} FROM {SCHEMA_UNIVERSIDADE}.{self.tabela} WHERE {self._condicao_chave()}"
+        linha = self.conn.execute(sql, valores_chave).fetchone()
+        self._registrar("get", None, sql, self._parametros_chave(valores_chave), linha)
+        return self._apresentar(linha)
 
-    def listar(self, filtros: dict[str, Any], limit: int, offset: int) -> list[dict[str, Any]]:
-        filtros = {k: v for k, v in filtros.items() if k in self.campos and v is not None}
-        where = " AND ".join(f"{k} = %s" for k in filtros)
-        sql = f"SELECT {self.projecao} FROM universidade.{self.tabela}"
+    def listar(self, filtros: dict[str, Any], limit: int, offset: int) -> list[Linha]:
+        filtros_validos = {chave: valor for chave, valor in filtros.items() if chave in self.campos and valor is not None}
+        where = " AND ".join(f"{campo} = %s" for campo in filtros_validos)
+        sql = f"SELECT {self.projecao} FROM {SCHEMA_UNIVERSIDADE}.{self.tabela}"
         if where:
             sql += " WHERE " + where
         sql += f" ORDER BY {', '.join(self.chave)} LIMIT %s OFFSET %s"
-        rows = self.conn.execute(sql, (*filtros.values(), limit, offset)).fetchall()
-        self._registrar("get_lista", None, sql, {**filtros, "limit": limit, "offset": offset}, rows)
-        return [limpar_senha(r) if self.segredos else r for r in rows]
+        parametros = (*filtros_validos.values(), limit, offset)
+        linhas = self.conn.execute(sql, parametros).fetchall()
+        self._registrar("get_lista", None, sql, {**filtros_validos, "limit": limit, "offset": offset}, linhas)
+        return [self._apresentar(linha) for linha in linhas]
 
-    def atualizar(self, chave: Any, campos: dict[str, Any]) -> dict[str, Any] | None:
-        antes = self.buscar(chave) if settings.evidencias_ativas else None
-        deps_antes = self._dependentes(chave) if settings.evidencias_ativas else None
-        campos = {k: v for k, v in campos.items() if k in self.campos and (k not in self.chave or v is not None)}
-        if not campos:
-            return self.buscar(chave)
-        values = dict(campos)
-        if "cpf" in values and values["cpf"] is not None:
-            values["cpf"] = int(values["cpf"])
-        where = " AND ".join(f"{c} = %s" for c in self.chave)
-        keyvals = chave if isinstance(chave, tuple) else (chave,)
-        assignments = ", ".join(f"{k} = %s" for k in values)
-        row = self.conn.execute(
-            f"UPDATE universidade.{self.tabela} SET {assignments} WHERE {where} RETURNING {self.projecao}",
-            (*values.values(), *keyvals),
-        ).fetchone()
-        new_key = tuple(values.get(c, old) for c, old in zip(self.chave, keyvals))
-        chave_depois = new_key if isinstance(chave, tuple) else new_key[0]
-        deps_depois = self._dependentes(chave_depois) if settings.evidencias_ativas else None
-        self._registrar("patch", antes, f"UPDATE universidade.{self.tabela} SET {assignments} WHERE {where} RETURNING {self.projecao}", {**values, **dict(zip(self.chave, keyvals))}, row, {"antes": deps_antes, "depois": deps_depois})
-        if self.segredos:
-            return limpar_senha(row)
-        if row and "cpf" in row and row["cpf"] is not None:
-            row["cpf"] = cpf_saida(row["cpf"])
-        return row
+    def atualizar(self, chave: Chave, campos: dict[str, Any]) -> Linha | None:
+        with self._ciclo_evidencia("patch", chave) as registro:
+            campos_validos = self._campos_atualizaveis(campos)
+            if not campos_validos:
+                return self.buscar(chave)
+            valores = self._normalizar_campos(campos_validos)
+            valores_chave = self._valores_chave(chave)
+            where = self._condicao_chave()
+            assignments = ", ".join(f"{campo} = %s" for campo in valores)
+            sql = f"UPDATE {SCHEMA_UNIVERSIDADE}.{self.tabela} SET {assignments} WHERE {where} RETURNING {self.projecao}"
+            parametros = (*valores.values(), *valores_chave)
+            linha = self.conn.execute(sql, parametros).fetchone()
+            if registro is not None:
+                registro.update(
+                    sql=sql,
+                    parametros={**valores, **self._parametros_chave(valores_chave)},
+                    linha=linha,
+                    chave_depois=self._nova_chave(chave, valores, valores_chave),
+                )
+            return self._apresentar(linha)
 
-    def remover(self, chave: Any) -> dict[str, Any] | None:
-        antes = self.buscar(chave) if settings.evidencias_ativas else None
-        deps_antes = self._dependentes(chave) if settings.evidencias_ativas else None
-        keyvals = chave if isinstance(chave, tuple) else (chave,)
-        where = " AND ".join(f"{c} = %s" for c in self.chave)
-        row = self.conn.execute(f"DELETE FROM universidade.{self.tabela} WHERE {where} RETURNING {self.projecao}", keyvals).fetchone()
-        deps_depois = self._dependentes(chave) if settings.evidencias_ativas else None
-        self._registrar("delete", antes, f"DELETE FROM universidade.{self.tabela} WHERE {where} RETURNING {self.projecao}", dict(zip(self.chave, keyvals)), row, {"antes": deps_antes, "depois": deps_depois})
-        if self.segredos:
-            return limpar_senha(row)
-        if row and "cpf" in row and row["cpf"] is not None:
-            row["cpf"] = cpf_saida(row["cpf"])
-        return row
+    def remover(self, chave: Chave) -> Linha | None:
+        with self._ciclo_evidencia("delete", chave) as registro:
+            valores_chave = self._valores_chave(chave)
+            sql = f"DELETE FROM {SCHEMA_UNIVERSIDADE}.{self.tabela} WHERE {self._condicao_chave()} RETURNING {self.projecao}"
+            linha = self.conn.execute(sql, valores_chave).fetchone()
+            if registro is not None:
+                registro.update(sql=sql, parametros=self._parametros_chave(valores_chave), linha=linha)
+            return self._apresentar(linha)

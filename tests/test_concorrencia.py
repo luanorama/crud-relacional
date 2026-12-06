@@ -1,64 +1,116 @@
 from concurrent.futures import ThreadPoolExecutor
 import secrets
+from collections.abc import Callable
+from typing import TypeVar
+
+T = TypeVar("T")
+NUMERO_REQUISICOES = 40
+THREADS_EXCLUSAO = NUMERO_REQUISICOES + 1
 
 
-def parallel(n, fn):
-    with ThreadPoolExecutor(max_workers=n) as pool:
-        return list(pool.map(lambda _: fn(), range(n)))
+def parallel(n: int, fn: Callable[[], T]) -> list[T]:
+    with ThreadPoolExecutor(max_workers=n) as executor:
+        return list(executor.map(lambda _: fn(), range(n)))
 
 
-def test_turma_unica_sob_concorrencia(client, auth):
-    import os
-    import psycopg
-    body = {"cod_disc": "COMP0311", "numero": 800 + secrets.randbelow(100), "ano": 2019, "semestre": 1}
-    replies = parallel(40, lambda: client.post("/turmas", json=body, headers=auth))
-    assert sum(r.status_code == 201 for r in replies) == 1
-    assert sum(r.status_code == 409 for r in replies) == 39
-    with psycopg.connect(host=os.getenv("DB_HOST", "localhost"), port=os.getenv("DB_PORT", "55432"), dbname=os.getenv("DB_NAME", "universidade_db"), user=os.getenv("DB_USER", "app_crud"), password=os.getenv("DB_PASSWORD", "app_test"), sslmode=os.getenv("DB_SSLMODE", "disable")) as conn:
-        count = conn.execute("SELECT count(*) FROM universidade.turma WHERE cod_disc=%s AND numero=%s AND ano=%s AND semestre=%s", (body["cod_disc"], body["numero"], body["ano"], body["semestre"])).fetchone()[0]
+def _criar_turmas(client, auth) -> list[int]:
+    numero_base = 1_000_000 + secrets.randbelow(100_000_000)
+    ids_turma = []
+    for indice in range(NUMERO_REQUISICOES):
+        resposta = client.post(
+            "/turmas",
+            json={
+                "cod_disc": "COMP0311",
+                "numero": numero_base + indice,
+                "ano": 2019,
+                "semestre": 1,
+            },
+            headers=auth,
+        )
+        assert resposta.status_code == 201, resposta.text
+        ids_turma.append(resposta.json()["id_turma"])
+    return ids_turma
+
+
+def _competir_inserts_com_exclusao(client, auth, ids_turma, matricula):
+    def inserir(indice):
+        return client.post(
+            "/leciona",
+            json={"id_turma": ids_turma[indice], "mat_professor": matricula},
+            headers=auth,
+        ).status_code
+
+    with ThreadPoolExecutor(max_workers=THREADS_EXCLUSAO) as executor:
+        inserts = [executor.submit(inserir, indice) for indice in range(NUMERO_REQUISICOES)]
+        exclusao = executor.submit(client.delete, f"/professores/{matricula}", headers=auth)
+        return [tarefa.result() for tarefa in inserts], exclusao.result()
+
+
+def _contar_leciona_sem_professor(db_conn) -> int:
+    with db_conn() as conn:
+        return conn.execute(
+            "SELECT count(*) FROM universidade.leciona l "
+            "LEFT JOIN universidade.professor p USING (mat_professor) "
+            "WHERE p.mat_professor IS NULL"
+        ).fetchone()[0]
+
+
+def test_turma_unica_sob_concorrencia(client, auth, db_conn):
+    body = {
+        "cod_disc": "COMP0311",
+        "numero": 800 + secrets.randbelow(100),
+        "ano": 2019,
+        "semestre": 1,
+    }
+    respostas = parallel(
+        NUMERO_REQUISICOES,
+        lambda: client.post("/turmas", json=body, headers=auth),
+    )
+    assert sum(resposta.status_code == 201 for resposta in respostas) == 1
+    assert sum(resposta.status_code == 409 for resposta in respostas) == NUMERO_REQUISICOES - 1
+    with db_conn() as conn:
+        count = conn.execute(
+            "SELECT count(*) FROM universidade.turma "
+            "WHERE cod_disc=%s AND numero=%s AND ano=%s AND semestre=%s",
+            (body["cod_disc"], body["numero"], body["ano"], body["semestre"]),
+        ).fetchone()[0]
     assert count == 1
 
 
-def test_cpf_unico_sob_concorrencia(client, auth):
-    import os
-    import psycopg
-    cpf = str(81000000000 + secrets.randbelow(999999999))
+def test_cpf_unico_sob_concorrencia(client, auth, db_conn, cpf_unico):
+    cpf = cpf_unico(81_000_000_000)
     body = {"cpf": cpf, "nome": "Concorrente", "login": f"conc_{cpf}"}
-    replies = parallel(40, lambda: client.post("/usuarios", json=body, headers=auth))
-    assert sum(r.status_code == 201 for r in replies) == 1
-    assert sum(r.status_code == 409 for r in replies) == 39
-    with psycopg.connect(host=os.getenv("DB_HOST", "localhost"), port=os.getenv("DB_PORT", "55432"), dbname=os.getenv("DB_NAME", "universidade_db"), user=os.getenv("DB_USER", "app_crud"), password=os.getenv("DB_PASSWORD", "app_test"), sslmode=os.getenv("DB_SSLMODE", "disable")) as conn:
-        count = conn.execute("SELECT count(*) FROM universidade.usuario WHERE cpf=%s", (int(cpf),)).fetchone()[0]
+    respostas = parallel(
+        NUMERO_REQUISICOES,
+        lambda: client.post("/usuarios", json=body, headers=auth),
+    )
+    assert sum(resposta.status_code == 201 for resposta in respostas) == 1
+    assert sum(resposta.status_code == 409 for resposta in respostas) == NUMERO_REQUISICOES - 1
+    with db_conn() as conn:
+        count = conn.execute(
+            "SELECT count(*) FROM universidade.usuario WHERE cpf=%s", (int(cpf),)
+        ).fetchone()[0]
     assert count == 1
     client.delete(f"/usuarios/{cpf}", headers=auth)
 
 
-def test_delete_professor_concorrente_com_inserts_leciona(client, auth):
-    import os
-    import psycopg
-    cpf = str(70000000000 + secrets.randbelow(999999999))
-    user = {"cpf": cpf, "nome": "Corrida FK", "login": f"fk_{cpf}"}
-    mat = f"Q{cpf[-6:]}"
-    assert client.post("/usuarios", json=user, headers=auth).status_code == 201
-    assert client.post("/professores", json={"mat_professor": mat, "cpf": cpf}, headers=auth).status_code == 201
-    tids = []
-    base_numero = 1_000_000 + secrets.randbelow(100_000_000)
-    for n in range(40):
-        r = client.post("/turmas", json={"cod_disc": "COMP0311", "numero": base_numero + n, "ano": 2019, "semestre": 1}, headers=auth)
-        assert r.status_code == 201, r.text
-        tids.append(r.json()["id_turma"])
-    def insert(i):
-        return client.post("/leciona", json={"id_turma": tids[i], "mat_professor": mat}, headers=auth).status_code
-    with ThreadPoolExecutor(max_workers=41) as pool:
-        inserts = [pool.submit(insert, i) for i in range(40)]
-        delete = pool.submit(client.delete, f"/professores/{mat}", headers=auth)
-        statuses = [f.result() for f in inserts]
-        deleted = delete.result()
-    assert set(statuses) <= {201, 409}
-    assert deleted.status_code in {200, 404}
-    with psycopg.connect(host=os.getenv("DB_HOST", "localhost"), port=os.getenv("DB_PORT", "55432"), dbname=os.getenv("DB_NAME", "universidade_db"), user=os.getenv("DB_USER", "app_crud"), password=os.getenv("DB_PASSWORD", "app_test"), sslmode=os.getenv("DB_SSLMODE", "disable")) as conn:
-        orphans = conn.execute("SELECT count(*) FROM universidade.leciona l LEFT JOIN universidade.professor p USING (mat_professor) WHERE p.mat_professor IS NULL").fetchone()[0]
-    assert orphans == 0
+def test_delete_professor_concorrente_com_inserts_leciona(client, auth, db_conn, cpf_unico):
+    cpf = cpf_unico()
+    matricula = f"Q{cpf[-6:]}"
+    usuario = {"cpf": cpf, "nome": "Corrida FK", "login": f"fk_{cpf}"}
+    assert client.post("/usuarios", json=usuario, headers=auth).status_code == 201
+    assert client.post(
+        "/professores", json={"mat_professor": matricula, "cpf": cpf}, headers=auth
+    ).status_code == 201
+
+    ids_turma = _criar_turmas(client, auth)
+    status_inserts, resposta_exclusao = _competir_inserts_com_exclusao(
+        client, auth, ids_turma, matricula
+    )
+    assert set(status_inserts) <= {201, 409}
+    assert resposta_exclusao.status_code in {200, 404}
+    assert _contar_leciona_sem_professor(db_conn) == 0
+
     client.delete(f"/usuarios/{cpf}", headers=auth)
-    for tid in tids:
-        client.delete(f"/turmas/{tid}", headers=auth)
+    for id_turma in ids_turma:
+        client.delete(f"/turmas/{id_turma}", headers=auth)

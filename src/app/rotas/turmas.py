@@ -1,43 +1,58 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, status
+from psycopg import Connection
 
 from app.db import get_conn
+from app.evidencia import GravadorEvidencia, obter_gravador
 from app.esquemas import TurmaCriar, TurmaPatch
 from app.repositorios.turma import TurmaRepositorio
+from app.repositorios.base import Linha
+from app.rotas.comum import Paginacao, obter_paginacao, ou_404
 from app.seguranca import exigir_api_key
 
 router = APIRouter(prefix="/turmas", tags=["turmas"], dependencies=[Depends(exigir_api_key)])
 
 
-@router.post("", status_code=status.HTTP_201_CREATED)
-def criar(body: TurmaCriar, conn=Depends(get_conn)):
-    return TurmaRepositorio(conn).inserir(body.model_dump(exclude_none=True))
+def obter_turma_repositorio(
+    conn: Connection = Depends(get_conn),
+    gravador: GravadorEvidencia | None = Depends(obter_gravador),
+) -> TurmaRepositorio:
+    return TurmaRepositorio(conn, gravador)
 
 
-@router.get("")
-def listar(ano: int | None = None, semestre: int | None = None, cod_disc: str | None = None,
-           limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0), conn=Depends(get_conn)):
-    return TurmaRepositorio(conn).listar({"ano": ano, "semestre": semestre, "cod_disc": cod_disc}, limit, offset)
+@router.post("", status_code=status.HTTP_201_CREATED, response_model=None)
+def criar(body: TurmaCriar, repo: TurmaRepositorio = Depends(obter_turma_repositorio)) -> Linha:
+    return repo.inserir(body.model_dump(exclude_none=True))
 
 
-@router.get("/{id_turma}")
-def buscar(id_turma: int, conn=Depends(get_conn)):
-    row = TurmaRepositorio(conn).buscar(id_turma)
-    if row is None:
-        raise HTTPException(404, "Turma não encontrada")
-    return row
+@router.get("", response_model=None)
+def listar(
+    paginacao: Annotated[Paginacao, Depends(obter_paginacao)],
+    ano: int | None = None,
+    semestre: int | None = None,
+    cod_disc: str | None = None,
+    repo: TurmaRepositorio = Depends(obter_turma_repositorio),
+) -> list[Linha]:
+    filtros = {"ano": ano, "semestre": semestre, "cod_disc": cod_disc}
+    return repo.listar(filtros, paginacao.limit, paginacao.offset)
 
 
-@router.patch("/{id_turma}")
-def atualizar(id_turma: int, body: TurmaPatch, conn=Depends(get_conn)):
-    row = TurmaRepositorio(conn).atualizar(id_turma, body.model_dump(exclude_unset=True))
-    if row is None:
-        raise HTTPException(404, "Turma não encontrada")
-    return row
+@router.get("/{id_turma}", response_model=None)
+def buscar(id_turma: int, repo: TurmaRepositorio = Depends(obter_turma_repositorio)) -> Linha:
+    return ou_404(repo.buscar(id_turma), "Turma não encontrada")
 
 
-@router.delete("/{id_turma}")
-def remover(id_turma: int, conn=Depends(get_conn)):
-    row = TurmaRepositorio(conn).remover(id_turma)
-    if row is None:
-        raise HTTPException(404, "Turma não encontrada")
-    return row
+@router.patch("/{id_turma}", response_model=None)
+def atualizar(
+    id_turma: int,
+    body: TurmaPatch,
+    repo: TurmaRepositorio = Depends(obter_turma_repositorio),
+) -> Linha:
+    linha = repo.atualizar(id_turma, body.model_dump(exclude_unset=True))
+    return ou_404(linha, "Turma não encontrada")
+
+
+@router.delete("/{id_turma}", response_model=None)
+def remover(id_turma: int, repo: TurmaRepositorio = Depends(obter_turma_repositorio)) -> Linha:
+    return ou_404(repo.remover(id_turma), "Turma não encontrada")

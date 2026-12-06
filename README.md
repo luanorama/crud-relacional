@@ -28,7 +28,7 @@ Os números de artigos são os da bibliografia fornecida pelo grupo; não são m
 
 - `sql/universidade.sql`: cópia byte a byte do dump recebido. SHA-256: `947F086DFAAAD1092831AD6FC677DEFD806E779631FA3BB4414BB7B333DFC9F6`.
 - `sql/pre_carga.sql`, `pos_carga.sql`, `papeis.sql`, `dw.sql`: preparação, ajuste idempotente das sequências e papéis.
-- `src/app`: API e repositórios.
+- `src/app`: API (`main.py`, `config.py`, `db.py`), validação e segurança (`esquemas.py`, `erros.py`, `seguranca.py`), rotas em `rotas/`, regras de criação em `servicos.py`, repositórios em `repositorios/` e registro sanitizado em `evidencia.py`.
 - `scripts/demo_crud.py`: demonstra operações somente sobre registros criados pela demonstração; grava snapshots sem `senha` em `evidencias/` e lista os registros criados/excluídos em `linhas_inseridas.csv`.
 - `docs/contrato_parte3.md`: interfaces com Apache Hop e chaves sugeridas.
 - `sql/bench_*`, `bench/`: experimento opcional isolado no schema `bench`.
